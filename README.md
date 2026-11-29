@@ -24,9 +24,9 @@ Single static executable. No dependencies, no driver, no service.
   `QueryPerformanceCounter`, and the scan reports the distribution, not one number.
 - **Finds the real knee.** A fixed 100 ns sweep over the first 50 µs above the
   floor catches the narrow fast band that a coarse step can walk straight past.
-- **Latency or power.** `--prefer latency` minimises p50 under the p95 cap;
-  `--prefer power` takes the coarsest band that still meets the latency budget,
-  and its middle.
+- **Latency or power.** `--prefer latency` minimises `p50` and `p95` across
+  stable plateaus; `--prefer power` takes the coarsest band that still meets
+  the latency budget, and its middle.
 - **Two modes.** Per-process by default (no admin needed); machine-wide only after
   an explicit `ticktune global on` and a reboot.
 - **Nothing hidden.** The registry key and the dynamic-tick setting are reported,

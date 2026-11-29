@@ -100,44 +100,91 @@ fn middle_of(points: &[Stats], group: &Plateau) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values[values.len() / 2]
+}
+
+fn plateau_from_slice(points: &[Stats], start: usize, end: usize) -> Plateau {
+    let p50s = points[start..end].iter().map(|s| s.p50_ms).collect();
+    Plateau {
+        start,
+        lo_100ns: points[start].period_100ns,
+        hi_100ns: points[end - 1].period_100ns,
+        p50_ms: median(p50s),
+        points: end - start,
+    }
+}
+
 /// Index of the recommended point and the plateau it belongs to.
 ///
 /// Inside the fast band every period measures the same, so the argmin is noise.
-/// Recommend the middle of the band instead: the edges are marginal by
-/// definition, and the middle reproduces across runs. The band is the
-/// contiguous plateau containing the best point, so it never claims a gap is
-/// equivalent.
+/// Score each plateau by `median(usable p50) + median(usable p95)` so clean
+/// two-tick plateaus beat bimodal knife-edge points whose p95 jumps by a full
+/// tick, and prefer multi-point plateaus over isolated lucky points (falling
+/// back to single-point plateaus only if none have multiple usable points).
+/// Recommend the middle of the winning plateau: the edges are marginal by
+/// definition, and the middle reproduces across runs.
 pub fn choose_band(points: &[Stats]) -> Option<(usize, Plateau)> {
-    let best_index = points
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.usable())
-        .min_by(|a, b| a.1.p50_ms.total_cmp(&b.1.p50_ms))?
-        .0;
-    let group = plateaus(points)
+    let mut candidates: Vec<(Plateau, usize, f64)> = plateaus(points)
         .into_iter()
-        .find(|p| best_index >= p.start && best_index < p.start + p.points)?;
+        .filter_map(|g| {
+            let mut p50s = Vec::new();
+            let mut p95s = Vec::new();
+            for s in &points[g.start..g.start + g.points] {
+                if s.usable() {
+                    p50s.push(s.p50_ms);
+                    p95s.push(s.p95_ms);
+                }
+            }
+            let usable_count = p50s.len();
+            if usable_count == 0 {
+                return None;
+            }
+            let score = median(p50s) + median(p95s);
+            Some((g, usable_count, score))
+        })
+        .collect();
+
+    if candidates.iter().any(|(_, count, _)| *count > 1) {
+        candidates.retain(|(_, count, _)| *count > 1);
+    }
+
+    let (group, _, _) = candidates.into_iter().min_by(|a, b| a.2.total_cmp(&b.2))?;
     let index = middle_of(points, &group)?;
     Some((index, group))
 }
 
-/// `Prefer::Power`: the middle of the coarsest plateau that is entirely inside
-/// the latency budget.
+/// `Prefer::Power`: the middle of the coarsest contiguous in-budget sub-run
+/// within a plateau.
 ///
-/// Taking the coarsest in-budget *point* (the obvious rule) recommends whatever
-/// noisy sample happened to be last, including an isolated fast point above a
-/// slow band. A lone point is excluded for the same reason: a one-point plateau
-/// above a slow run is measurement noise, not a setting.
+/// Plateaus that cross the budget boundary are trimmed to their contiguous
+/// `within_budget` sub-runs rather than dropped wholesale, while single-point
+/// sub-runs are still excluded so isolated noisy samples above a slow band
+/// cannot win.
 pub fn choose_power_band(points: &[Stats]) -> Option<(usize, Plateau)> {
-    let group = plateaus(points)
-        .into_iter()
-        .filter(|g| g.points > 1)
-        .filter(|g| {
-            points[g.start..g.start + g.points]
-                .iter()
-                .all(Stats::within_budget)
-        })
-        .max_by_key(|g| g.hi_100ns)?;
+    let mut best: Option<Plateau> = None;
+    for g in plateaus(points) {
+        let mut i = g.start;
+        let end = g.start + g.points;
+        while i < end {
+            if !points[i].within_budget() {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            while i < end && points[i].within_budget() {
+                i += 1;
+            }
+            if i - run_start > 1 {
+                let sub = plateau_from_slice(points, run_start, i);
+                if best.is_none_or(|b| sub.hi_100ns > b.hi_100ns) {
+                    best = Some(sub);
+                }
+            }
+        }
+    }
+    let group = best?;
     let index = middle_of(points, &group)?;
     Some((index, group))
 }
@@ -178,15 +225,7 @@ pub fn plateaus(points: &[Stats]) -> Vec<Plateau> {
             hi = next_hi;
             j += 1;
         }
-        let mut p50s: Vec<f64> = points[i..j].iter().map(|s| s.p50_ms).collect();
-        p50s.sort_by(f64::total_cmp);
-        out.push(Plateau {
-            start: i,
-            lo_100ns: points[i].period_100ns,
-            hi_100ns: points[j - 1].period_100ns,
-            p50_ms: p50s[p50s.len() / 2],
-            points: j - i,
-        });
+        out.push(plateau_from_slice(points, i, j));
         i = j;
     }
     out
@@ -580,5 +619,70 @@ mod tests {
         assert_eq!(classify_global(15.6, 15.5, 15.625), Verdict::PerProcess);
         // Something already holds a fine request: no conclusion possible.
         assert_eq!(classify_global(1.02, 1.02, 15.625), Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn latency_prefers_clean_plateau_over_bimodal_knife_edge() {
+        let mut points = Vec::new();
+        // 3-tick floor.
+        for p in 5000..=5014 {
+            points.push(stat(p, 1.488, 1.488, 0.0));
+        }
+        // Bimodal knife-edge barcode: alternating 1.003/1.504 and 1.504/1.504,
+        // plus one lucky 1-point clean sample inside the barcode.
+        for p in 5015..=5065 {
+            if p == 5024 {
+                points.push(stat(p, 1.003, 1.004, 0.0));
+            } else if p % 3 == 0 {
+                points.push(stat(p, 1.003, 1.504, 0.0));
+            } else {
+                points.push(stat(p, 1.504, 1.504, 0.0));
+            }
+        }
+        // Clean 2-tick plateau.
+        for p in 5066..=5080 {
+            let p50 = 1.013 + (p - 5066) as f64 * 0.002;
+            points.push(stat(p, p50, p50 + 0.001, 0.0));
+        }
+        let (index, band) = choose_band(&points).unwrap();
+        assert_eq!((band.lo_100ns, band.hi_100ns), (5066, 5080));
+        assert_eq!(points[index].period_100ns, 5073);
+    }
+
+    #[test]
+    fn latency_keeps_fast_band_when_no_clean_alternative_exists() {
+        let mut points = Vec::new();
+        for p in (5000..5106).step_by(10) {
+            points.push(stat(p, 1.505, 1.510, 0.0));
+        }
+        for p in 5106..=5132 {
+            points.push(stat(p, 1.017, 1.517, 0.0));
+        }
+        for p in (5133..=5200).step_by(10) {
+            points.push(stat(p, 1.518, 1.520, 0.0));
+        }
+        let (index, band) = choose_band(&points).unwrap();
+        assert_eq!((band.lo_100ns, band.hi_100ns), (5106, 5132));
+        assert_eq!(points[index].period_100ns, 5119);
+    }
+
+    #[test]
+    fn power_uses_in_budget_subrun_when_plateau_crosses_budget() {
+        let points = vec![
+            // Lower plateau wholly within budget.
+            stat(6200, 1.220, 1.230, 0.0),
+            stat(6300, 1.240, 1.250, 0.0),
+            stat(6400, 1.260, 1.270, 0.0),
+            // Next plateau crosses the 1.35 ms budget at 6800.
+            stat(6600, 1.312, 1.320, 0.0),
+            stat(6700, 1.333, 1.340, 0.0),
+            stat(6800, 1.355, 1.360, 0.0),
+            // Isolated 1-point in-budget sub-run before going over budget.
+            stat(6900, 1.340, 1.345, 0.0),
+            stat(7000, 1.380, 1.390, 0.0),
+        ];
+        let (index, band) = choose_power_band(&points).unwrap();
+        assert_eq!((band.lo_100ns, band.hi_100ns, band.points), (6600, 6700, 2));
+        assert_eq!(points[index].period_100ns, 6600);
     }
 }
