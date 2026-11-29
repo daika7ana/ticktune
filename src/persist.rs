@@ -100,7 +100,10 @@ fn task_xml(exe: &str, period_100ns: u32, user: &str) -> String {
 /// The account the task runs as. Unlike `InteractiveToken`, S4U does not infer
 /// the principal from the registering user, so it must be named.
 fn current_user() -> Result<String, String> {
-    let user = std::env::var("USERNAME").map_err(|_| "USERNAME is not set".to_string())?;
+    let user = match std::env::var("USERNAME") {
+        Ok(user) if !user.is_empty() => user,
+        _ => return Err("USERNAME is not set".to_string()),
+    };
     match std::env::var("USERDOMAIN") {
         Ok(domain) if !domain.is_empty() => Ok(format!("{domain}\\{user}")),
         _ => Ok(user),
@@ -167,6 +170,20 @@ pub fn start_startup() -> Result<(), String> {
     Ok(())
 }
 
+/// End a running holder and report the task that was there. `/End` only asks
+/// Task Scheduler to terminate it, so the caller must wait for the tick to move:
+/// `/Create` alone does not stop a live holder, whose older period would skew
+/// the next measurement.
+pub fn stop_startup() -> Result<Option<Logon>, String> {
+    let Some(task) = ensure_ours()? else {
+        return Ok(None);
+    };
+    // Fails when the task is not running, which is normal and must not block
+    // the replacement.
+    let _ = schtasks().args(["/End", "/TN", TASK_NAME]).output();
+    Ok(Some(task))
+}
+
 /// Whether a task with our name exists, even if its arguments cannot be read.
 pub fn task_exists() -> bool {
     schtasks()
@@ -179,16 +196,11 @@ pub fn task_exists() -> bool {
 
 /// Delete the task and report what was there. The caller checks afterwards
 /// whether the request is really gone: deleting a task does not stop a holder
-/// that already runs as S4U.
+/// that already runs as S4U, which is why the running instance is ended first.
 pub fn remove_startup() -> Result<Option<Logon>, String> {
-    let Some(task) = ensure_ours()? else {
+    let Some(task) = stop_startup()? else {
         return Ok(None);
     };
-    // S4U holders are not tied to the interactive session, so deleting the task
-    // alone would leave the request raised until reboot. `/End` fails when the
-    // task is not running, which is normal and must not block `/Delete`; the
-    // caller's tick check is the real signal for a surviving holder.
-    let _ = schtasks().args(["/End", "/TN", TASK_NAME]).output();
     let out = schtasks()
         .args(["/Delete", "/TN", TASK_NAME, "/F"])
         .output()
@@ -258,7 +270,9 @@ fn write_utf16(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-/// schtasks writes UTF-16; accept that and anything else gracefully.
+/// `schtasks` writes UTF-16 with a BOM for `/XML`, but on some hosts it emits
+/// BOM-less text in the console code page. Accept all of them, so a non-ASCII
+/// executable path still round-trips.
 fn decode(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let units: Vec<u16> = rest
@@ -272,9 +286,21 @@ fn decode(bytes: &[u8]) -> String {
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)
+    } else if let Ok(text) = std::str::from_utf8(bytes) {
+        text.to_string()
     } else {
-        String::from_utf8_lossy(bytes).into_owned()
+        decode_oem(bytes)
     }
+}
+
+#[cfg(windows)]
+fn decode_oem(bytes: &[u8]) -> String {
+    crate::nt::oem_to_string(bytes)
+}
+
+#[cfg(not(windows))]
+fn decode_oem(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 fn xml_escape(s: &str) -> String {

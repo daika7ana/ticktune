@@ -229,6 +229,14 @@ pub fn ms(period_100ns: u32) -> f64 {
     period_100ns as f64 / UNITS_PER_MS
 }
 
+/// Milliseconds for a raw tick delta, e.g. between two `QueryPerformanceCounter`
+/// reads. Subtract the counters **before** scaling: `counter * 1000.0` leaves
+/// f64's exact integer range after ~10 days of uptime at 10 MHz, which would
+/// quantise a 1 ms sample to whole milliseconds.
+pub fn ticks_to_ms(delta_ticks: i64, freq_hz: i64) -> f64 {
+    delta_ticks as f64 * 1000.0 / freq_hz as f64
+}
+
 /// Convert milliseconds to timer units, rounding to the nearest one. Values
 /// outside the `u32` range saturate, which the caller's range check rejects.
 pub fn period_from_ms(ms: f64) -> u32 {
@@ -476,6 +484,13 @@ mod tests {
         assert_eq!((band.lo_100ns, band.hi_100ns), (5106, 5110));
         assert!(gap[index].within_budget());
         assert!(gap[index].period_100ns <= 5110);
+    }
+
+    #[test]
+    fn tick_delta_converts_with_sub_millisecond_precision() {
+        // A 1 ms delta at 10 MHz, as the sampler passes it.
+        assert!((ticks_to_ms(10_000, 10_000_000) - 1.0).abs() < 1e-9);
+        assert!((ticks_to_ms(5_119, 10_000_000) - 0.5119).abs() < 1e-9);
     }
 
     #[test]

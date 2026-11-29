@@ -47,6 +47,24 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
 }
 
+/// Decode text Windows wrote in the OEM code page. `schtasks /XML` declares
+/// UTF-16 but can emit BOM-less single-byte text, so decoding it as UTF-8 turns
+/// a non-ASCII path into U+FFFD and marks a healthy task stale.
+pub fn oem_to_string(bytes: &[u8]) -> String {
+    const CP_OEMCP: u32 = 1;
+    let len = bytes.len().min(i32::MAX as usize) as i32;
+    unsafe {
+        let needed =
+            MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, core::ptr::null_mut(), 0);
+        if needed <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let mut wide = vec![0u16; needed as usize];
+        MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed);
+        String::from_utf16_lossy(&wide)
+    }
+}
+
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtSetTimerResolution(desired: u32, set: u8, actual: *mut u32) -> i32;
@@ -60,6 +78,14 @@ unsafe extern "system" {
     fn SetThreadPriority(thread: Handle, priority: i32) -> i32;
     fn GetThreadPriority(thread: Handle) -> i32;
     fn SetProcessInformation(process: Handle, class: u32, info: *mut c_void, size: u32) -> i32;
+    fn MultiByteToWideChar(
+        code_page: u32,
+        flags: u32,
+        bytes: *const u8,
+        len: i32,
+        wide: *mut u16,
+        wide_len: i32,
+    ) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
     fn GetLastError() -> u32;
     fn LockFileEx(
@@ -204,21 +230,26 @@ pub fn is_elevated() -> bool {
 /// Keep the process out of EcoQoS so an occluded window cannot silently drop
 /// our timer-resolution guarantee. Best effort, ignore failure.
 pub fn ignore_timer_resolution_throttling() {
-    // PROCESS_POWER_THROTTLING_STATE { Version, ControlMask, StateMask }.
-    // A set StateMask bit turns a control ON; zero means "do not throttle".
-    let mut state = [1u32, EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION, 0];
-    let ok = unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            PROCESS_POWER_THROTTLING,
-            state.as_mut_ptr() as *mut c_void,
-            core::mem::size_of_val(&state) as u32,
-        )
-    };
-    if ok == 0 {
-        crate::cli::err(format_args!(
-            "warning: could not opt out of power throttling"
-        ));
+    // One call per flag: IGNORE_TIMER_RESOLUTION is Windows 11 only, and an
+    // unknown ControlMask bit fails the whole call, losing EXECUTION_SPEED too
+    // on Windows 10. Its own failure is expected there, so stay quiet.
+    for (mask, warn) in [(EXECUTION_SPEED, true), (IGNORE_TIMER_RESOLUTION, false)] {
+        // PROCESS_POWER_THROTTLING_STATE { Version, ControlMask, StateMask }.
+        // A set StateMask bit turns a control ON; zero means "do not throttle".
+        let mut state = [1u32, mask, 0];
+        let ok = unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                PROCESS_POWER_THROTTLING,
+                state.as_mut_ptr() as *mut c_void,
+                core::mem::size_of_val(&state) as u32,
+            )
+        };
+        if ok == 0 && warn {
+            crate::cli::err(format_args!(
+                "warning: could not opt out of power throttling"
+            ));
+        }
     }
 }
 

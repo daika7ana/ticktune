@@ -97,6 +97,18 @@ notes:
         format!("{:.4}", stats::ms(p))
     }
 
+    /// Wait up to ~1 s for the tick to move off `period`. `schtasks /End` only
+    /// requests termination, so an S4U holder is still alive when it returns.
+    fn wait_tick_above(period: u32) -> bool {
+        for _ in 0..20 {
+            if nt::query().is_ok_and(|r| r.current > period) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    }
+
     fn take<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, Fail> {
         *i += 1;
         args.get(*i)
@@ -475,7 +487,7 @@ notes:
             return Err(Fail::Usage("the period must be at least 1 x 100ns".into()));
         }
 
-        let range = nt::query().map_err(Fail::Op)?;
+        let mut range = nt::query().map_err(Fail::Op)?;
         if period < range.finest || period > range.coarsest {
             return Err(Fail::Usage(format!(
                 "{period} x 100ns is outside the platform range {}..{}",
@@ -491,6 +503,16 @@ notes:
                     "refusing --persist: the logon holder would only affect itself. Enable global mode and reboot first.".into(),
                 ));
             }
+        }
+
+        if persist {
+            // `/Create` does not stop a live holder, so its older (finer) request
+            // would skew `observed` and keep the tick at or below `period`,
+            // hiding a failed start. End it before measuring.
+            if let Some(task) = persist::stop_startup().map_err(Fail::Op)? {
+                wait_tick_above(task.period_100ns);
+            }
+            range = nt::query().map_err(Fail::Op)?;
         }
 
         nt::ignore_timer_resolution_throttling();
@@ -652,7 +674,10 @@ notes:
                 "global: inconclusive - the tick is already {} ms, so something holds a fine request.",
                 fmt_period(range.current)
             );
-            if persist::logon_task().is_some_and(|t| t.period_100ns == range.current) {
+            // The kernel can report the finest tick (0.5000 ms) whatever was
+            // requested, so test "at least as fine", as `startup remove` does,
+            // rather than equality. An unowned task is not ours to remove.
+            if persist::logon_task().is_some_and(|t| t.owned && range.current <= t.period_100ns) {
                 outln!(
                     "the logon task holds it: run `ticktune startup remove`, verify, then `apply --persist` again."
                 );
@@ -761,12 +786,14 @@ notes:
                         "not installed"
                     }
                 );
-                if let (Some(task), Ok(range)) = (removed, nt::query()) {
-                    if range.current <= task.period_100ns {
-                        errln!(
-                            "warning: the tick is still {:.3} ms; a holder that was running keeps its request until reboot",
-                            stats::ms(range.current)
-                        );
+                if let Some(task) = removed {
+                    if !wait_tick_above(task.period_100ns) {
+                        if let Ok(range) = nt::query() {
+                            errln!(
+                                "warning: the tick is still {:.3} ms; a holder that was running keeps its request until reboot, or another process holds one",
+                                stats::ms(range.current)
+                            );
+                        }
                     }
                 }
                 Ok(())

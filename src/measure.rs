@@ -34,7 +34,10 @@ unsafe extern "system" {
 /// the `--no-console` holder.
 pub fn escape_pressed() -> bool {
     const VK_ESCAPE: i32 = 0x1B;
-    unsafe { GetAsyncKeyState(VK_ESCAPE) & 1 != 0 }
+    let state = unsafe { GetAsyncKeyState(VK_ESCAPE) };
+    // Bit 0 is cleared by any process that calls GetAsyncKeyState, and bit 15
+    // (currently down) is what survives another app polling the same key.
+    state & 1 != 0 || state < 0
 }
 
 /// `STD_INPUT_HANDLE`: `(DWORD)-10`.
@@ -109,11 +112,11 @@ fn qpc_freq_hz() -> i64 {
     })
 }
 
-/// Time one `Sleep(1)`, in milliseconds, using `QueryPerformanceCounter`.
-pub fn qpc_now_ms() -> f64 {
+/// Raw `QueryPerformanceCounter` value.
+fn qpc_ticks() -> i64 {
     let mut counter = 0i64;
     unsafe { QueryPerformanceCounter(&mut counter) };
-    counter as f64 * 1000.0 / qpc_freq_hz() as f64
+    counter
 }
 
 /// Run `samples + WARMUP` sleeps and return the recorded durations in ms.
@@ -125,11 +128,12 @@ pub fn sample_sleep(samples: usize) -> Vec<f64> {
         return Vec::new();
     }
 
+    let freq = qpc_freq_hz();
     let mut out = Vec::with_capacity(samples);
     for i in 0..samples.saturating_add(WARMUP) {
-        let start = qpc_now_ms();
+        let start = qpc_ticks();
         unsafe { Sleep(1) };
-        let elapsed = qpc_now_ms() - start;
+        let elapsed = crate::stats::ticks_to_ms(qpc_ticks() - start, freq);
         if i >= WARMUP {
             out.push(elapsed);
         }

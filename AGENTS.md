@@ -36,8 +36,10 @@ build.
   on `any(windows, test)` so its pure parsing tests run on Linux. Task presence
   is `task_exists()` (`/Query /TN`); `logon_task()` returns `None` when an
   edited task's arguments don't parse, so it is not an existence check.
-  `remove_startup()` ends a running instance before deleting it, because an S4U
-  holder outlives the interactive session.
+  `stop_startup()` ends a live holder (an S4U holder outlives the interactive
+  session); `remove_startup()` calls it before deleting, and `apply --persist`
+  calls it first so the old period cannot skew the new measurement. `/End` only
+  requests termination, so callers wait for the tick.
 - `src/main.rs` — hand-rolled CLI dispatch (no clap); most of the file is the
   `cfg(windows)` `cli` module.
 
