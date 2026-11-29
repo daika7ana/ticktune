@@ -12,6 +12,7 @@ unsafe extern "system" {
     fn QueryPerformanceCounter(out: *mut i64) -> i32;
     fn Sleep(ms: u32);
     fn GetStdHandle(std_handle: u32) -> *mut c_void;
+    fn GetConsoleMode(handle: *mut c_void, mode: *mut u32) -> i32;
     fn GetNumberOfConsoleInputEvents(handle: *mut c_void, pending: *mut u32) -> i32;
     fn ReadConsoleInputW(
         handle: *mut c_void,
@@ -99,6 +100,42 @@ pub fn console_escape_pressed() -> bool {
     saw_esc
 }
 
+/// Block until ESC is typed into this console, discarding other events.
+/// Returns false when stdin is not a console (redirected or detached), so the
+/// caller can sleep instead of retrying a read that cannot work.
+pub fn wait_console_escape() -> bool {
+    const KEY_EVENT: u16 = 0x1;
+    const VK_ESCAPE: u16 = 0x1B;
+
+    let stdin = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let mut mode = 0u32;
+    if unsafe { GetConsoleMode(stdin, &mut mode) } == 0 {
+        return false;
+    }
+    loop {
+        let mut record = unsafe { core::mem::zeroed::<InputRecord>() };
+        let mut read = 0u32;
+        if unsafe { ReadConsoleInputW(stdin, &mut record, 1, &mut read) } == 0 {
+            return false;
+        }
+        if read == 1
+            && record.event_type == KEY_EVENT
+            && record.key.down != 0
+            && record.key.virtual_key == VK_ESCAPE
+        {
+            return true;
+        }
+    }
+}
+
+/// `Sleep(INFINITE)`. Nothing can reach the holder (no console, ESC disabled),
+/// so waking on a timer would only cost power.
+pub fn sleep_forever() -> ! {
+    loop {
+        unsafe { Sleep(u32::MAX) };
+    }
+}
+
 /// QPC frequency never changes during a boot, so read it once.
 static QPC_FREQ_HZ: OnceLock<i64> = OnceLock::new();
 
@@ -119,17 +156,17 @@ fn qpc_ticks() -> i64 {
     counter
 }
 
-/// Run `samples + WARMUP` sleeps and return the recorded durations in ms.
-///
-/// The caller is responsible for priority (see `nt`). Interference
-/// is left in the data on purpose; `Stats` classifies it.
-pub fn sample_sleep(samples: usize) -> Vec<f64> {
+/// Run `samples + WARMUP` sleeps into `out`, in ms, reusing its allocation
+/// across a scan. The caller is responsible for priority (see `nt`).
+/// Interference is left in the data on purpose; `Stats` classifies it.
+pub fn sample_sleep(out: &mut Vec<f64>, samples: usize) {
+    out.clear();
     if samples == 0 {
-        return Vec::new();
+        return;
     }
 
     let freq = qpc_freq_hz();
-    let mut out = Vec::with_capacity(samples);
+    out.reserve(samples);
     for i in 0..samples.saturating_add(WARMUP) {
         let start = qpc_ticks();
         unsafe { Sleep(1) };
@@ -138,5 +175,4 @@ pub fn sample_sleep(samples: usize) -> Vec<f64> {
             out.push(elapsed);
         }
     }
-    out
 }

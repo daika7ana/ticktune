@@ -56,20 +56,20 @@ pub fn run(opts: &Options) -> Result<Report, String> {
 
 /// Request `period`, let it settle, then sample. `Stats` is given the requested
 /// period, not the granted one: the request is the candidate being evaluated.
-fn measure_point(period: u32, samples: usize) -> Result<Stats, String> {
+fn measure_point(period: u32, samples: usize, durations: &mut Vec<f64>) -> Result<Stats, String> {
     // Release first: a coarser request does not necessarily move a tick that
     // this process's previous, finer request already holds. That is why the
     // original tool killed and respawned its process for every candidate.
     let _ = nt::release();
     nt::set(period)?;
     std::thread::sleep(Duration::from_millis(20));
-    let mut durations = measure::sample_sleep(samples);
-    Ok(Stats::from_samples(period, &mut durations))
+    measure::sample_sleep(durations, samples);
+    Ok(Stats::from_samples(period, durations))
 }
 
-fn progress(done: usize, total: usize, period: u32) {
-    use std::io::{IsTerminal, Write};
-    if std::io::stderr().is_terminal() {
+fn progress(show: bool, done: usize, total: usize, period: u32) {
+    use std::io::Write;
+    if show {
         let _ = write!(
             std::io::stderr(),
             "\r  scanning {done}/{total}   {:.4} ms   ",
@@ -78,14 +78,15 @@ fn progress(done: usize, total: usize, period: u32) {
     }
 }
 
-fn end_progress() {
-    use std::io::{IsTerminal, Write};
-    if std::io::stderr().is_terminal() {
+fn end_progress(show: bool) {
+    use std::io::Write;
+    if show {
         let _ = writeln!(std::io::stderr());
     }
 }
 
 fn scan(opts: &Options, range: Range) -> Result<Report, String> {
+    use std::io::IsTerminal;
     let list: Vec<u32> = stats::dense_grid(range.finest, range.coarsest)
         .into_iter()
         .chain(stats::coarse_grid(range.finest, range.coarsest))
@@ -93,6 +94,10 @@ fn scan(opts: &Options, range: Range) -> Result<Report, String> {
     let total = list.len();
     let mut points = Vec::with_capacity(total);
     let mut partial = false;
+    // One buffer for the whole scan: 547 points at 200 samples is a lot of
+    // short-lived allocations otherwise.
+    let mut durations = Vec::with_capacity(opts.samples);
+    let show_progress = std::io::stderr().is_terminal();
 
     // Drain a press that happened before the scan started.
     let _ = measure::console_escape_pressed();
@@ -102,10 +107,10 @@ fn scan(opts: &Options, range: Range) -> Result<Report, String> {
             partial = true;
             break;
         }
-        points.push(measure_point(period, opts.samples)?);
-        progress(points.len(), total, period);
+        points.push(measure_point(period, opts.samples, &mut durations)?);
+        progress(show_progress, points.len(), total, period);
     }
-    end_progress();
+    end_progress(show_progress);
     if partial {
         err(format_args!(
             "  stopped (ESC) after {} points",
@@ -128,7 +133,7 @@ fn scan(opts: &Options, range: Range) -> Result<Report, String> {
 
     let stable = match (&chosen, partial) {
         (Some(c), false) => {
-            let again = measure_point(c.period_100ns, opts.samples)?;
+            let again = measure_point(c.period_100ns, opts.samples, &mut durations)?;
             (again.p50_ms - c.p50_ms).abs() <= 0.04
         }
         _ => false,

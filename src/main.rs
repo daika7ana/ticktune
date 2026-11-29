@@ -527,9 +527,15 @@ notes:
         // `nt::set` reports success even when the platform silently falls back
         // to a coarser tick, so show what this process actually sleeps. Plain
         // samples only: no `prepare_sampling`, which raises this thread for the
-        // whole process lifetime and would make the holder cost more.
-        let observed = Stats::from_samples(period, &mut measure::sample_sleep(50));
-        outln!("observed     p50 {:.3} ms", observed.p50_ms);
+        // whole process lifetime and would make the holder cost more. The logon
+        // holder skips this: its stdout is discarded, and 60 waits at logon are
+        // not worth it.
+        if !from_task {
+            let mut durations = Vec::new();
+            measure::sample_sleep(&mut durations, 50);
+            let observed = Stats::from_samples(period, &mut durations);
+            outln!("observed     p50 {:.3} ms", observed.p50_ms);
+        }
         if persist {
             persist::install_startup(period).map_err(Fail::Op)?;
             // `/Run` returning success does not prove the holder is alive, so
@@ -595,35 +601,39 @@ notes:
         // in another window (a game in front of it) does nothing. --no-console
         // keeps the holder windowless, which also removes Ctrl+C; it has no
         // console to focus, so there the desktop-wide key state is polled.
-        let escape: fn() -> bool = if no_console {
-            measure::escape_pressed
-        } else {
-            measure::console_escape_pressed
-        };
         if no_console {
             unsafe {
                 FreeConsole();
             }
-        }
-        if esc {
-            let _ = escape(); // drop a press from before we started
-            loop {
-                if escape() {
-                    outln!("released (ESC)");
-                    return Ok(());
+            if esc {
+                let _ = measure::escape_pressed(); // drop a press from before we started
+                loop {
+                    if measure::escape_pressed() {
+                        outln!("released (ESC)");
+                        return Ok(());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        } else if esc {
+            let _ = measure::console_escape_pressed(); // drop a press from before we started
+            // Block in the console read instead of polling: a foreground holder
+            // then costs no wakeups while it waits.
+            if measure::wait_console_escape() {
+                outln!("released (ESC)");
+                return Ok(());
             }
         }
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(3600));
-        }
+        // No console to read, or ESC disabled: only closing the process or
+        // `startup remove` releases the request.
+        measure::sleep_forever()
     }
 
     /// Prepare, sample once, and print the effective distribution.
     fn sample_and_print(samples: usize) {
         nt::prepare_sampling();
-        let mut v = measure::sample_sleep(samples);
+        let mut v = Vec::new();
+        measure::sample_sleep(&mut v, samples);
         let s = Stats::from_samples(0, &mut v);
         outln!(
             "{}",
@@ -632,12 +642,14 @@ notes:
     }
 
     fn cmd_status() -> Result<(), Fail> {
-        let range = nt::query().map_err(Fail::Op)?;
         outln!("effective (this process)");
         sample_and_print(1000);
         outln!(
             "note: this process made no request; the value above is the ambient tick shared by every process"
         );
+        // After the samples: at a 15.625 ms tick the query would otherwise be
+        // printed ~16 s stale.
+        let range = nt::query().map_err(Fail::Op)?;
         print_query_block(&range);
         Ok(())
     }
@@ -690,11 +702,16 @@ notes:
         }
 
         nt::prepare_sampling();
-        let mut v = measure::sample_sleep(500);
-        let base = Stats::from_samples(0, &mut v);
+        // 100 samples is ~1.7 s at the coarsest tick, and p50 does not move
+        // between 100 and 500 on a quiet machine.
+        let mut durations = Vec::new();
+        measure::sample_sleep(&mut durations, 100);
+        let base = Stats::from_samples(0, &mut durations);
         outln!("baseline p50={:.3} ms", base.p50_ms);
 
         nt::set(range.finest).map_err(Fail::Op)?;
+        // Let the tick switch before the child samples, as `scan` does per point.
+        std::thread::sleep(std::time::Duration::from_millis(20));
 
         let outcome = child_check(base.p50_ms, stats::ms(range.coarsest));
         let release = nt::release().map_err(Fail::Op);
@@ -707,7 +724,7 @@ notes:
 
         let exe = std::env::current_exe().map_err(|e| Fail::Op(format!("current_exe: {e}")))?;
         let out = std::process::Command::new(exe)
-            .args(["measure", "--samples", "200"])
+            .args(["measure", "--samples", "100"])
             .creation_flags(nt::CREATE_NO_WINDOW)
             .output()
             .map_err(|e| Fail::Op(format!("spawn measure: {e}")))?;

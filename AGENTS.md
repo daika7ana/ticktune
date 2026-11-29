@@ -80,9 +80,13 @@ revive the old name.
   flashes at logon; `InteractiveToken` would show one before `main` runs. S4U
   stores no password and needs the "Log on as a batch job" right (administrators
   have it); it is only safe because `--persist` already requires global mode.
-- `apply` is a holder that also takes 50 plain samples for its `observed` line:
-  it calls `ignore_timer_resolution_throttling()`, never `prepare_sampling()`
-  (which also raises the thread to time-critical for the process lifetime).
+- `apply` is a holder that also takes 50 plain samples for its `observed` line
+  (skipped with `--from-task`, whose stdout goes nowhere): it calls
+  `ignore_timer_resolution_throttling()`, never `prepare_sampling()` (which also
+  raises the thread to time-critical for the process lifetime).
+- A waiting holder must not wake: foreground applies block in
+  `ReadConsoleInputW`, `--no-console` ones sleep `INFINITE`. Only a
+  `--no-console` holder that keeps ESC polls, because no console exists to read.
 
 ## Build / release
 
