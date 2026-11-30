@@ -116,6 +116,54 @@ fn plateau_from_slice(points: &[Stats], start: usize, end: usize) -> Plateau {
     }
 }
 
+/// Tolerance on `p50 + p95` inside the winning latency plateau (~6 us each on
+/// p50 and p95). Flat plateaus stay intact under normal jitter, while linear
+/// `2 x period` ramps narrow to their low end and exclude p95-spiking edges.
+const LATENCY_BAND_MARGIN_MS: f64 = 0.012;
+
+fn narrow_latency_band(points: &[Stats], group: Plateau) -> Plateau {
+    let slice = &points[group.start..group.start + group.points];
+    let Some(min_score) = slice
+        .iter()
+        .filter(|s| s.usable())
+        .map(|s| s.p50_ms + s.p95_ms)
+        .min_by(f64::total_cmp)
+    else {
+        return group;
+    };
+    let limit = min_score + LATENCY_BAND_MARGIN_MS;
+
+    let mut best: Option<(Plateau, f64)> = None;
+    let mut i = group.start;
+    let end = group.start + group.points;
+    while i < end {
+        let s = &points[i];
+        if !s.usable() || s.p50_ms + s.p95_ms > limit {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < end {
+            let cur = &points[i];
+            if !cur.usable() || cur.p50_ms + cur.p95_ms > limit {
+                break;
+            }
+            i += 1;
+        }
+        if i - run_start > 1 {
+            let sub = plateau_from_slice(points, run_start, i);
+            let p50s = points[run_start..i].iter().map(|p| p.p50_ms).collect();
+            let p95s = points[run_start..i].iter().map(|p| p.p95_ms).collect();
+            let score = median(p50s) + median(p95s);
+            if best.is_none_or(|(_, b_score)| score < b_score) {
+                best = Some((sub, score));
+            }
+        }
+    }
+
+    best.map_or(group, |(sub, _)| sub)
+}
+
 /// Index of the recommended point and the plateau it belongs to.
 ///
 /// Inside the fast band every period measures the same, so the argmin is noise.
@@ -123,8 +171,10 @@ fn plateau_from_slice(points: &[Stats], start: usize, end: usize) -> Plateau {
 /// two-tick plateaus beat bimodal knife-edge points whose p95 jumps by a full
 /// tick, and prefer multi-point plateaus over isolated lucky points (falling
 /// back to single-point plateaus only if none have multiple usable points).
-/// Recommend the middle of the winning plateau: the edges are marginal by
-/// definition, and the middle reproduces across runs.
+/// Narrow the winning plateau to the lowest contiguous sub-band within
+/// `LATENCY_BAND_MARGIN_MS` of its best `p50 + p95` so linear ramps land near
+/// their clean floor instead of halfway up a 50 us plateau, then recommend the
+/// middle of that band.
 pub fn choose_band(points: &[Stats]) -> Option<(usize, Plateau)> {
     let mut candidates: Vec<(Plateau, usize, f64)> = plateaus(points)
         .into_iter()
@@ -151,6 +201,7 @@ pub fn choose_band(points: &[Stats]) -> Option<(usize, Plateau)> {
     }
 
     let (group, _, _) = candidates.into_iter().min_by(|a, b| a.2.total_cmp(&b.2))?;
+    let group = narrow_latency_band(points, group);
     let index = middle_of(points, &group)?;
     Some((index, group))
 }
@@ -645,8 +696,32 @@ mod tests {
             points.push(stat(p, p50, p50 + 0.001, 0.0));
         }
         let (index, band) = choose_band(&points).unwrap();
-        assert_eq!((band.lo_100ns, band.hi_100ns), (5066, 5080));
-        assert_eq!(points[index].period_100ns, 5073);
+        assert_eq!((band.lo_100ns, band.hi_100ns), (5066, 5069));
+        assert_eq!(points[index].period_100ns, 5067);
+    }
+
+    #[test]
+    fn latency_narrows_linear_ramp_past_p95_cliff() {
+        let mut points = Vec::new();
+        // 3-tick floor.
+        for p in 5000..=5025 {
+            let p50 = 1.500 + (p - 5000) as f64 * 0.0003;
+            points.push(stat(p, p50, p50 + 0.001, 0.0));
+        }
+        // Transition edge: low p50, but p95 still jumps to 3 ticks.
+        for p in 5026..=5029 {
+            points.push(stat(p, 1.006, 1.508, 0.0));
+        }
+        // Clean linear 2 * period ramp across 248 points.
+        for p in 5030..=5277 {
+            let p50 = 2.0 * ms(p);
+            points.push(stat(p, p50, p50 + 0.001, 0.0));
+        }
+        let (index, band) = choose_band(&points).unwrap();
+        assert_eq!(band.lo_100ns, 5030);
+        assert!(band.hi_100ns <= 5065);
+        assert!(points[index].period_100ns >= 5030 && points[index].period_100ns <= 5065);
+        assert!(points[index].p95_ms < 1.015);
     }
 
     #[test]
